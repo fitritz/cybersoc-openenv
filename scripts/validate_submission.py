@@ -12,12 +12,16 @@ if str(ROOT) not in sys.path:
 
 from src.env.baseline import run_baseline
 from src.env.environment import SupportOpsEnv
+from src.api.app import app
+
+from fastapi.testclient import TestClient
 
 
 REQUIRED_FILES = [
     "openenv.yaml",
     "Dockerfile",
     "README.md",
+    "inference.py",
     "scripts/run_baseline.py",
 ]
 
@@ -63,12 +67,44 @@ def check_baseline() -> list[str]:
     return errors
 
 
+def check_api_contract() -> list[str]:
+    errors: list[str] = []
+    client = TestClient(app)
+
+    health = client.get("/")
+    if health.status_code != 200:
+        errors.append("health endpoint failed")
+
+    tasks = client.get("/tasks")
+    if tasks.status_code != 200:
+        errors.append("tasks endpoint failed")
+
+    reset = client.post("/reset", params={"task_id": "easy_incident_triage"})
+    if reset.status_code != 200:
+        errors.append("reset endpoint failed")
+
+    state = client.get("/state")
+    if state.status_code != 200:
+        errors.append("state endpoint failed")
+    else:
+        payload = state.json()
+        if not payload.get("initialized", False):
+            errors.append("state endpoint did not report initialized=true after reset")
+
+    grader = client.get("/grader")
+    if grader.status_code != 200:
+        errors.append("grader endpoint failed")
+
+    return errors
+
+
 def main() -> None:
     checks = {
         "missing_files": check_files(),
         "openenv_yaml": check_openenv_yaml(),
         "tasks_graders": check_tasks_and_graders(),
         "baseline": check_baseline(),
+        "api_contract": check_api_contract(),
     }
 
     failed = {name: issues for name, issues in checks.items() if issues}

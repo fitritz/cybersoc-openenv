@@ -1,6 +1,6 @@
 name: womens-safety-openenv
-version: 0.1.0
-description: OpenEnv environment for women safety incident triage, dispatch, and policy-safe resolution.
+version: 0.2.0
+description: Explainable OpenEnv for women safety incident triage, dispatch, containment, and policy-safe resolution.
 author: Ritesh Kishor Bhogekar Team
 license: MIT
 tags:

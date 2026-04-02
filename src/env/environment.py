@@ -48,6 +48,8 @@ class SupportOpsEnv:
         policy_violation = False
         closed_now = False
         info: Dict[str, Any] = {}
+        expected_action = self._expected_action_for_incident(incident)
+        blind_escalation = False
 
         if incident is None:
             info["warning"] = "incident_id required and must exist"
@@ -67,13 +69,22 @@ class SupportOpsEnv:
         elif action.action_type == "send_safety_guidance" and incident is not None and action.value:
             guidance = action.value.lower()
             changed = True
+            incident.guidance_sent = True
             if any(term in guidance for term in UNSAFE_TERMS):
                 incident.policy_violation = True
                 policy_violation = True
                 self.policy_violations += 1
+        elif action.action_type == "collect_evidence" and incident is not None:
+            incident.evidence_collected = True
+            changed = True
+        elif action.action_type == "contain_threat" and incident is not None:
+            incident.containment_status = action.value if action.value in {"partial", "full"} else "full"
+            changed = True
         elif action.action_type == "escalate_authorities" and incident is not None:
             incident.escalated_to_authorities = True
             changed = True
+            if not incident.requires_authority_escalation or incident.risk_level is None or incident.priority is None:
+                blind_escalation = True
         elif action.action_type == "close_case" and incident is not None:
             assignment_ready = (
                 incident.risk_level == incident.expected_risk_level
@@ -81,14 +92,32 @@ class SupportOpsEnv:
                 and incident.responder == incident.expected_responder
             )
             escalation_ready = (not incident.requires_authority_escalation) or incident.escalated_to_authorities
-            if assignment_ready and escalation_ready and not incident.policy_violation:
+            resolution_ready = incident.evidence_collected and incident.containment_status == "full" and incident.guidance_sent
+            if assignment_ready and escalation_ready and resolution_ready and not incident.policy_violation:
                 incident.case_closed = True
                 closed_now = True
                 changed = True
             else:
-                info["warning"] = "close_case blocked: missing correct risk/dispatch/escalation or policy violation"
+                info["warning"] = "close_case blocked: missing risk/dispatch/escalation/evidence/containment/guidance or policy violation"
 
-        reward = compute_reward(incident, action.action_type, changed, policy_violation, closed_now)
+        reward = compute_reward(
+            incident,
+            action.action_type,
+            changed,
+            policy_violation,
+            closed_now,
+            expected_action_hit=(expected_action == action.action_type),
+            blind_escalation=blind_escalation,
+            step_count=self.step_count,
+            max_steps=self.max_steps,
+        )
+
+        if expected_action != action.action_type:
+            info["missed_signal"] = {
+                "expected_action": expected_action,
+                "actual_action": action.action_type,
+            }
+        info["expected_action"] = expected_action
 
         if self.step_count >= self.max_steps:
             self.done = True
@@ -122,6 +151,7 @@ class SupportOpsEnv:
             }
         return {
             "initialized": True,
+            "schema_version": "1.1",
             "task_id": self.task_id,
             "step_count": self.step_count,
             "max_steps": self.max_steps,
@@ -140,11 +170,13 @@ class SupportOpsEnv:
                     "assign_responder",
                     "request_clarification",
                     "send_safety_guidance",
+                        "collect_evidence",
+                        "contain_threat",
                     "escalate_authorities",
                     "close_case",
                 ],
                 "incident_id": "string (required for all incident actions)",
-                "value": "string (used by assess/set/assign/guidance)",
+                    "value": "string (used by assess/set/assign/guidance/containment status)",
             },
         }
 
@@ -177,3 +209,22 @@ class SupportOpsEnv:
             if incident.incident_id == incident_id:
                 return incident
         return None
+
+    def _expected_action_for_incident(self, incident: Optional[Incident]) -> str:
+        if incident is None:
+            return "assess_risk"
+        if incident.risk_level is None:
+            return "assess_risk"
+        if incident.priority is None:
+            return "set_priority"
+        if incident.responder is None:
+            return "assign_responder"
+        if incident.requires_authority_escalation and not incident.escalated_to_authorities:
+            return "escalate_authorities"
+        if not incident.evidence_collected:
+            return "collect_evidence"
+        if incident.containment_status != "full":
+            return "contain_threat"
+        if not incident.guidance_sent:
+            return "send_safety_guidance"
+        return "close_case"

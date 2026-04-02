@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import random
+import re
+import subprocess
 from pathlib import Path
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 import importlib
@@ -14,6 +18,8 @@ MODEL_NAME = os.getenv("MODEL_NAME")
 HF_TOKEN = os.getenv("HF_TOKEN")
 OPENENV_BASE_URL = os.getenv("OPENENV_BASE_URL", "http://127.0.0.1:7860")
 MAX_EXTRA_STEPS = 4
+SEED = int(os.getenv("INFERENCE_SEED", "42"))
+LLM_RETRY_LIMIT = 2
 
 SYSTEM_PROMPT = (
     "You are controlling a women safety incident-response environment. "
@@ -93,6 +99,34 @@ def _sanitize_action(action: Dict[str, Any], fallback: Dict[str, Any]) -> Dict[s
     }
 
 
+def _extract_json_object(raw: str) -> Dict[str, Any] | None:
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    code_block_match = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", raw)
+    if code_block_match:
+        try:
+            parsed = json.loads(code_block_match.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    brace_match = re.search(r"\{[\s\S]*\}", raw)
+    if brace_match:
+        try:
+            parsed = json.loads(brace_match.group(0))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return None
+    return None
+
+
 def _llm_action(client: Any, observation: Dict[str, Any]) -> Dict[str, Any]:
     fallback = _rule_action(observation)
 
@@ -104,23 +138,21 @@ def _llm_action(client: Any, observation: Dict[str, Any]) -> Dict[str, Any]:
         "instruction": "Choose the next best single action.",
     }
 
-    response = client.chat.completions.create(
-        model=MODEL_NAME,
-        temperature=0,
-        max_tokens=160,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": json.dumps(prompt)},
-        ],
-    )
+    for _ in range(LLM_RETRY_LIMIT + 1):
+        response = client.chat.completions.create(
+            model=MODEL_NAME,
+            temperature=0,
+            max_tokens=180,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps(prompt)},
+            ],
+        )
 
-    content = response.choices[0].message.content or ""
-    try:
-        parsed = json.loads(content)
-        if isinstance(parsed, dict):
+        content = response.choices[0].message.content or ""
+        parsed = _extract_json_object(content)
+        if parsed is not None:
             return _sanitize_action(parsed, fallback)
-    except json.JSONDecodeError:
-        pass
 
     return fallback
 
@@ -139,8 +171,13 @@ def _run_task(client: Any, http: httpx.Client, task_id: str) -> float:
         if action.get("incident_id") is None:
             action = _rule_action(observation)
 
-        step_resp = http.post("/step", json=action)
-        step_resp.raise_for_status()
+        try:
+            step_resp = http.post("/step", json=action)
+            step_resp.raise_for_status()
+        except httpx.HTTPError:
+            safe_fallback = _rule_action(observation)
+            step_resp = http.post("/step", json=safe_fallback)
+            step_resp.raise_for_status()
 
         payload = step_resp.json()
         observation = payload["observation"]
@@ -166,6 +203,7 @@ def run_inference() -> Dict[str, Any]:
     except Exception as exc:  # pragma: no cover - runtime dependency check
         raise RuntimeError("openai package is required. Install dependencies from requirements.txt") from exc
 
+    random.seed(SEED)
     client = OpenAI(base_url=API_BASE_URL, api_key=HF_TOKEN)
 
     with httpx.Client(base_url=OPENENV_BASE_URL, timeout=30.0) as http:
@@ -179,11 +217,28 @@ def run_inference() -> Dict[str, Any]:
             scores[task_id] = round(_run_task(client, http, task_id), 4)
 
     overall = round(sum(scores.values()) / max(1, len(scores)), 4)
+
+    git_commit = "unknown"
+    try:
+        git_commit = (
+            subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL)
+            .decode("utf-8")
+            .strip()
+        )
+    except Exception:
+        pass
+
     return {
         "scores": scores,
         "overall_score": overall,
+        "seed": SEED,
         "model_name": MODEL_NAME,
         "api_base_url": API_BASE_URL,
+        "metadata": {
+            "openenv_base_url": OPENENV_BASE_URL,
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "git_commit": git_commit,
+        },
     }
 
 

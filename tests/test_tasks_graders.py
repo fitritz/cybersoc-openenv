@@ -21,3 +21,6 @@ def test_baseline_returns_all_tasks() -> None:
     assert "scores" in results
     assert len(results["scores"]) >= 3
     assert 0.0 <= results["overall_score"] <= 1.0
+    assert "benchmarks" in results
+    assert "random_policy" in results["benchmarks"]
+    assert "heuristic_policy" in results["benchmarks"]
